@@ -8,13 +8,16 @@ permissions:
 
 jobs:
   build:
-    name: Build signed NJOL APK
+    name: Build signed NJOL Release
     runs-on: ubuntu-latest
     timeout-minutes: 180
 
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
 
       - name: Setup Java 17
         uses: actions/setup-java@v4
@@ -29,14 +32,20 @@ jobs:
 
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
 
+          test -x "$SDKMANAGER"
+
+          # sdkmanager закрывает pipe после принятия лицензий.
+          # Поэтому временно отключаем pipefail для команды yes.
+          set +o pipefail
           yes | "$SDKMANAGER" --licenses >/dev/null
+          set -o pipefail
 
           "$SDKMANAGER" --install \
             "platforms;android-37" \
             "build-tools;36.0.0" \
             "ndk;25.2.9519653"
 
-      - name: Restore NJOL keystore
+      - name: Restore NJOL release keystore
         shell: bash
         env:
           KEYSTORE_B64: ${{ secrets.NJOL_RELEASE_KEYSTORE_B64 }}
@@ -69,15 +78,16 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Build arm64 Release
+      - name: Build arm64 Release and run tests
         shell: bash
         run: |
           set -euo pipefail
 
           chmod +x gradlew
+          rm -rf ZalithLauncher/build/outputs/apk/release
           mkdir -p release-files
 
-          ./gradlew --no-daemon \
+          ./gradlew --no-daemon --stacktrace \
             :ZalithLauncher:testReleaseUnitTest \
             :ZalithLauncher:assembleRelease \
             -Darch=arm64
@@ -99,7 +109,7 @@ jobs:
 
           rm -rf ZalithLauncher/build/outputs/apk/release
 
-          ./gradlew --no-daemon \
+          ./gradlew --no-daemon --stacktrace \
             :ZalithLauncher:assembleRelease \
             -Darch=all
 
@@ -113,7 +123,7 @@ jobs:
 
           cp "$APK" release-files/NJOL-release-universal.apk
 
-      - name: Verify APKs
+      - name: Verify APK signature, package and version
         shell: bash
         run: |
           set -euo pipefail
@@ -121,26 +131,78 @@ jobs:
           APKSIGNER="$ANDROID_HOME/build-tools/36.0.0/apksigner"
           AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
 
+          test -x "$APKSIGNER"
+          test -x "$AAPT2"
+
           for APK in release-files/*.apk; do
+            echo "Checking $APK"
+
             "$APKSIGNER" verify --verbose "$APK"
 
-            "$AAPT2" dump badging "$APK" \
-              | grep -q "com.napolejavaon.launcher"
+            BADGING="$("$AAPT2" dump badging "$APK")"
 
-            "$AAPT2" dump badging "$APK" \
-              | grep -q "versionName='1.0.0'"
+            echo "$BADGING" | grep -q \
+              "package: name='com.napolejavaon.launcher'"
+
+            echo "$BADGING" | grep -q \
+              "versionName='1.0.0'"
+
+            echo "$BADGING" >> release-files/apk-info.txt
           done
 
-      - name: Generate checksums
+      - name: Check APK architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          AAPT2="$ANDROID_HOME/build-tools/36.0.0/aapt2"
+
+          ARM64_INFO="$("$AAPT2" dump badging \
+            release-files/NJOL-release-arm64.apk)"
+
+          UNIVERSAL_INFO="$("$AAPT2" dump badging \
+            release-files/NJOL-release-universal.apk)"
+
+          echo "$ARM64_INFO" | grep -q \
+            "native-code: 'arm64-v8a'"
+
+          echo "$UNIVERSAL_INFO" | grep -q \
+            "native-code: 'arm64-v8a' 'armeabi-v7a' 'x86' 'x86_64'"
+
+      - name: Create GPL source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -f LICENSE
+          test -f LICENSE_RU.md
+          test -f README.md
+          test -f README_NJOL_RU.md
+          test -f RELEASE_RU.md
+          test -f THIRD_PARTY_NOTICES_RU.md
+
+          git archive \
+            --format=zip \
+            --prefix="NJOL-release-test/" \
+            -o "release-files/NJOL-Source-release-test.zip" \
+            HEAD
+
+      - name: Generate SHA-256 checksums
         shell: bash
         run: |
           set -euo pipefail
 
           cd release-files
-          sha256sum *.apk > NJOL-checksums.txt
+
+          sha256sum \
+            NJOL-release-arm64.apk \
+            NJOL-release-universal.apk \
+            NJOL-Source-release-test.zip \
+            > NJOL-checksums.txt
+
           sha256sum -c NJOL-checksums.txt
 
-      - name: Upload signed APKs
+      - name: Upload signed APKs and source
         uses: actions/upload-artifact@v4
         with:
           name: NJOL-release-test
